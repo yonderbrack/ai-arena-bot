@@ -2,6 +2,7 @@ import os
 import json
 import base64
 import hashlib
+import hmac
 import re
 import asyncio
 import threading
@@ -21,12 +22,127 @@ from bs4 import BeautifulSoup
 
 PORT = int(os.getenv("PORT", "8000"))
 
+# === ROBLOX -> DISCORD STATUS ===
+ROBLOX_PLACE_ID = 112506405105181
+ROBLOX_STATUS_SECRET = os.getenv("ROBLOX_STATUS_SECRET", "")
+ROBLOX_SERVER_TIMEOUT = 90
+_roblox_servers = {}
+_roblox_lock = threading.Lock()
+_bot_loop = None
+
+def _roblox_status_text():
+    now = time.time()
+    with _roblox_lock:
+        expired = [
+            job_id for job_id, item in _roblox_servers.items()
+            if now - item["updated"] > ROBLOX_SERVER_TIMEOUT
+        ]
+        for job_id in expired:
+            _roblox_servers.pop(job_id, None)
+
+        names = []
+        seen = set()
+        for item in _roblox_servers.values():
+            for name in item["players"]:
+                clean = str(name).strip()
+                key = clean.casefold()
+                if clean and key not in seen:
+                    seen.add(key)
+                    names.append(clean)
+
+    if not names:
+        return "AI Arena | Roblox: 0 graczy"
+
+    prefix = f"AI Arena | Roblox: {len(names)} | "
+    visible = []
+    for name in names:
+        candidate = prefix + ", ".join(visible + [name])
+        if len(candidate) > 128:
+            break
+        visible.append(name)
+
+    remaining = len(names) - len(visible)
+    text = prefix + ", ".join(visible)
+    if remaining:
+        suffix = f" +{remaining}"
+        text = text[:128 - len(suffix)] + suffix
+    return text[:128]
+
+async def update_roblox_presence():
+    if not bot.is_ready():
+        return
+    try:
+        await bot.change_presence(
+            activity=discord.Game(name=_roblox_status_text())
+        )
+    except Exception as e:
+        print(f"ROBLOX presence error: {e}")
+
+@tasks.loop(seconds=30)
+async def roblox_presence_refresh():
+    await update_roblox_presence()
+
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-type", "text/plain")
         self.end_headers()
         self.wfile.write(b"OK - AI Arena Bot running")
+
+    def do_POST(self):
+        if self.path != "/roblox":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        expected = ROBLOX_STATUS_SECRET
+        supplied = self.headers.get("X-Roblox-Secret", "")
+        if not expected or not hmac.compare_digest(supplied, expected):
+            self.send_response(403)
+            self.end_headers()
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 65536:
+                raise ValueError("Invalid request size")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if int(payload.get("placeId", 0)) != ROBLOX_PLACE_ID:
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            job_id = str(payload.get("jobId", "")).strip()
+            raw_players = payload.get("players", [])
+            if not job_id or not isinstance(raw_players, list):
+                raise ValueError("Invalid Roblox payload")
+
+            players = []
+            for player in raw_players:
+                if isinstance(player, str):
+                    name = player.strip()
+                    if name and len(name) <= 32 and name not in players:
+                        players.append(name)
+
+            with _roblox_lock:
+                _roblox_servers[job_id] = {
+                    "players": players,
+                    "updated": time.time()
+                }
+
+            self.send_response(200)
+            self.send_header("Content-type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+            loop = _bot_loop
+            if loop and loop.is_running():
+                asyncio.run_coroutine_threadsafe(update_roblox_presence(), loop)
+        except Exception as e:
+            print(f"ROBLOX POST error: {e}")
+            self.send_response(400)
+            self.end_headers()
+
     def log_message(self, format, *args):
         return
 
@@ -873,7 +989,12 @@ async def check_hall_of_fame_loop():
 
 @bot.event
 async def on_ready():
+    global _bot_loop
+    _bot_loop = asyncio.get_running_loop()
     print(f"READY {bot.user}")
+    if not roblox_presence_refresh.is_running():
+        roblox_presence_refresh.start()
+    await update_roblox_presence()
     if not check_lista.is_running():
         check_lista.start()
     if not check_wyniki_loop.is_running():
@@ -907,5 +1028,3 @@ except Exception as e:
     traceback.print_exc()
     while True:
         time.sleep(60)
-
-
